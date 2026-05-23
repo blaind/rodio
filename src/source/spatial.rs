@@ -57,9 +57,9 @@ where
         let max_diff = dist_sq(left_ear, right_ear).sqrt();
         let left_dist = left_dist_sq.sqrt();
         let right_dist = right_dist_sq.sqrt();
-        let left_diff_modifier = (((left_dist - right_dist) / max_diff + 1.0) / 4.0 + 0.5).min(1.0);
+        let left_diff_modifier = (((right_dist - left_dist) / max_diff + 1.0) / 4.0 + 0.5).min(1.0);
         let right_diff_modifier =
-            (((right_dist - left_dist) / max_diff + 1.0) / 4.0 + 0.5).min(1.0);
+            (((left_dist - right_dist) / max_diff + 1.0) / 4.0 + 0.5).min(1.0);
         let left_dist_modifier = (1.0 / left_dist_sq).min(1.0);
         let right_dist_modifier = (1.0 / right_dist_sq).min(1.0);
         self.input
@@ -115,5 +115,43 @@ where
     #[inline]
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.input.try_seek(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spatial;
+    use crate::buffer::SamplesBuffer;
+    use crate::math::nz;
+    use crate::Sample;
+
+    /// The levels of the left and the right ear for an emitter on the axis through both ears.
+    fn levels(emitter: f32, ear_gap: f32) -> (Sample, Sample) {
+        let mut spatial = Spatial::new(
+            SamplesBuffer::new(nz!(1), nz!(48000), vec![1.0; 4]),
+            [emitter, 0.0, 0.0],
+            [-ear_gap / 2.0, 0.0, 0.0],
+            [ear_gap / 2.0, 0.0, 0.0],
+        );
+        (spatial.next().unwrap(), spatial.next().unwrap())
+    }
+
+    #[test]
+    fn equidistant_emitter_has_equal_volume() {
+        for ear_gap in [0.2, 2.0, 2.4] {
+            let (left, right) = levels(0.0, ear_gap);
+            assert_eq!(left, right);
+        }
+    }
+
+    #[test]
+    fn nearer_ear_is_louder() {
+        for ear_gap in [0.2, 2.0, 2.4] {
+            for distance in [0.5, 2.0, 5.3, 10.0, 100.0] {
+                let (left, right) = levels(distance, ear_gap);
+                assert!(right > left, "{distance} away, ears {ear_gap} apart");
+                assert_eq!(levels(-distance, ear_gap), (right, left));
+            }
+        }
     }
 }
