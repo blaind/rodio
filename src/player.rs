@@ -564,7 +564,8 @@ mod tests {
                     let samples: Vec<_> = output.take(100_000).collect();
                     let frames: Vec<_> = samples.chunks_exact(2).collect();
                     let begin = frames.iter().position(|frame| frame[1] < 0.0).unwrap();
-                    assert!(begin.abs_diff(length * rate.get() as usize / 48000) < 8);
+                    // The queue waits until the mixer has asked for the new format.
+                    assert!(begin.abs_diff(length * rate.get() as usize / 48000) < 40);
                     assert!(frames[begin + 4..]
                         .iter()
                         .all(|frame| **frame == [0.5, -0.5]));

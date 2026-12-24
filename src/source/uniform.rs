@@ -5,6 +5,9 @@ use crate::common::{ChannelCount, SampleRate};
 use crate::conversions::{ChannelCountConverter, SampleRateConverter};
 use crate::Source;
 
+/// A source is asked for its format again after this number of frames, or earlier if its span ends.
+pub(crate) const FRAMES_BETWEEN_CHECKS: usize = 32;
+
 /// An iterator that reads from a `Source` and converts the samples to a
 /// specific type, sample-rate and channels count.
 ///
@@ -62,7 +65,10 @@ where
         let input = SameChannels {
             iter: input,
             channels: from_channels,
-            left_in_frame: 0,
+            sample_rate: from_sample_rate,
+            until_check: 0,
+            interval: 1,
+            until_span_end: 0,
             changed: false,
         };
         let input =
@@ -84,7 +90,7 @@ where
                 if self.left_in_frame == 0 {
                     // `Speed` changes the sample rate at any time.
                     let converter = inner.inner_mut();
-                    converter.set_input_rate(converter.inner().iter.sample_rate());
+                    converter.set_input_rate(converter.inner().sample_rate);
                     self.left_in_frame = self.target_channels.get();
                 }
                 if let Some(value) = inner.next() {
@@ -159,13 +165,21 @@ where
 
 /// Reads whole frames while the source keeps its number of channels.
 ///
-/// This is checked before each frame and not only where a span ends, because not every source
-/// reports its spans, or reports them correctly.
+/// This is also checked inside of a span, because not every source reports its spans, or reports
+/// them correctly. The checks are not cheap, a player asks through ten sources inside each other.
 #[derive(Clone, Debug)]
 struct SameChannels<I> {
     iter: I,
     channels: ChannelCount,
-    left_in_frame: u16,
+    // The sample rate at the last check.
+    sample_rate: SampleRate,
+    // Samples until the next check, always whole frames.
+    until_check: usize,
+    // Frames from this check to the next one. The first ones are short, because `Speed` can get
+    // its factor with the first sample.
+    interval: usize,
+    // Samples until the reported end of the span, 0 if it is unknown.
+    until_span_end: usize,
     // The source goes on with another number of channels, and with the first one.
     changed: bool,
 }
@@ -177,6 +191,35 @@ impl<I> SameChannels<I> {
     }
 }
 
+impl<I> SameChannels<I>
+where
+    I: Source,
+{
+    /// Whether the next frame still has the same number of channels.
+    #[inline(never)]
+    fn check(&mut self) -> bool {
+        self.sample_rate = self.iter.sample_rate();
+        self.changed = self.changed || self.iter.channels() != self.channels;
+        if self.changed {
+            return false;
+        }
+
+        let channels = self.channels.get() as usize;
+        if self.until_span_end == 0 {
+            // A span always ends between two frames here. Some sources report another end.
+            let span_len = self.iter.current_span_len().unwrap_or(0);
+            self.until_span_end = span_len.div_ceil(channels).saturating_mul(channels);
+        }
+        self.until_check = self.interval * channels;
+        if self.until_span_end > 0 {
+            self.until_check = self.until_check.min(self.until_span_end);
+            self.until_span_end -= self.until_check;
+        }
+        self.interval = (2 * self.interval).min(FRAMES_BETWEEN_CHECKS);
+        true
+    }
+}
+
 impl<I> Iterator for SameChannels<I>
 where
     I: Source,
@@ -185,14 +228,10 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<<I as Iterator>::Item> {
-        if self.left_in_frame == 0 {
-            self.changed = self.changed || self.iter.channels() != self.channels;
-            if self.changed {
-                return None;
-            }
-            self.left_in_frame = self.channels.get();
+        if self.until_check == 0 && !self.check() {
+            return None;
         }
-        self.left_in_frame -= 1;
+        self.until_check -= 1;
         self.iter.next()
     }
 
@@ -204,7 +243,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::UniformSourceIterator;
+    use super::{UniformSourceIterator, FRAMES_BETWEEN_CHECKS};
     use crate::buffer::SamplesBuffer;
     use crate::math::nz;
     use crate::queue::queue;
@@ -305,18 +344,25 @@ mod tests {
                 48000, 48001, 60000, 96000, 95999, 24000, 48000, 1, 44100, 200_000, 48000,
             ] {
                 sample_rate.store(rate, Relaxed);
+                let changed_at = last;
                 let before = ratio;
                 ratio = rate as Sample / target.get() as Sample;
-                for index in 0..100 {
+                let mut steps_after = 0;
+                while steps_after < 100 {
                     let place = output.next().unwrap();
                     let step = place - last;
-                    last = place;
-                    // The sample after the change is still at the old distance.
-                    let expected = if index == 0 { before } else { ratio };
+                    // Every step has the old length until the next check, and then the new one.
+                    if steps_after > 0 || (step - ratio).abs() < 0.001 {
+                        steps_after += 1;
+                    }
+                    let expected = if steps_after > 0 { ratio } else { before };
                     assert!(
                         (step - expected).abs() < 0.001,
-                        "step {step} instead of {expected}, {index} samples after {rate} Hz"
+                        "step {step} instead of {expected} at {place} after {rate} Hz"
                     );
+                    let latest = changed_at + (FRAMES_BETWEEN_CHECKS + 2) as Sample + before;
+                    assert!(steps_after > 0 || place < latest, "still not {rate} Hz");
+                    last = place;
                 }
             }
 

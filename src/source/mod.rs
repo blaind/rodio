@@ -46,6 +46,7 @@ pub use self::stoppable::Stoppable;
 pub use self::take::TakeDuration;
 pub use self::triangle::TriangleWave;
 pub use self::uniform::UniformSourceIterator;
+pub(crate) use self::uniform::FRAMES_BETWEEN_CHECKS;
 pub use self::zero::Zero;
 
 mod agc;

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::source::{Empty, SeekError, Source, Zero};
+use crate::source::{Empty, SeekError, Source, Zero, FRAMES_BETWEEN_CHECKS};
 use crate::Sample;
 
 use crate::common::{ChannelCount, SampleRate};
@@ -40,6 +40,7 @@ pub fn queue(keep_alive_if_empty: bool) -> (Arc<SourcesQueueInput>, SourcesQueue
         padding_samples_remaining: 0,
         reported_channels: Cell::new(None),
         reported_sample_rate: Cell::new(None),
+        waits_for_reader: false,
     };
 
     (input, output)
@@ -128,6 +129,10 @@ pub struct SourcesQueueOutput {
     // another format than that of the next sound.
     reported_channels: Cell<Option<ChannelCount>>,
     reported_sample_rate: Cell<Option<SampleRate>>,
+
+    // The current source is a silence in the format that the reader expects. The next sound has
+    // another one, and starts when the reader has asked again.
+    waits_for_reader: bool,
 }
 
 /// Returns a threshold span length that ensures frame alignment.
@@ -179,7 +184,7 @@ impl Source for SourcesQueueOutput {
 
     #[inline]
     fn channels(&self) -> ChannelCount {
-        let channels = if !self.current.is_exhausted() {
+        let channels = if !self.waits_for_reader && !self.current.is_exhausted() {
             // Current source is active (producing samples)
             // - Initially: never (Empty is exhausted immediately)
             // - After append: the appended source while playing
@@ -203,7 +208,7 @@ impl Source for SourcesQueueOutput {
 
     #[inline]
     fn sample_rate(&self) -> SampleRate {
-        let sample_rate = if !self.current.is_exhausted() {
+        let sample_rate = if !self.waits_for_reader && !self.current.is_exhausted() {
             // Current source is active (producing samples)
             self.current.sample_rate()
         } else if let Some((next, _)) = self.input.next_sounds.lock().unwrap().front() {
@@ -250,6 +255,13 @@ impl Iterator for SourcesQueueOutput {
                 return Some(0.0);
             }
 
+            if self.waits_for_reader && self.reader_has_asked() {
+                self.samples_consumed_in_span = 0;
+                if self.go_next().is_err() {
+                    return None;
+                }
+            }
+
             // Basic situation that will happen most of the time.
             if let Some(sample) = self.current.next() {
                 self.samples_consumed_in_span += 1;
@@ -284,6 +296,13 @@ impl Iterator for SourcesQueueOutput {
 }
 
 impl SourcesQueueOutput {
+    // Whether the format was asked for since the silence began. The silence still completes a frame.
+    fn reader_has_asked(&self) -> bool {
+        let channels = self.current.channels().get() as usize;
+        self.reported_channels.get().is_some()
+            && self.samples_consumed_in_span.is_multiple_of(channels)
+    }
+
     // Called when `current` is empty, and we must jump to the next element.
     // Returns `Ok` if the sound should continue playing, or an error if it should stop.
     //
@@ -301,6 +320,7 @@ impl SourcesQueueOutput {
             Box::new(Zero::new_samples(channels, sample_rate, samples(channels))) as Box<_>
         };
 
+        self.waits_for_reader = false;
         let (next, signal_after_end) = {
             let mut next_sounds = self.input.next_sounds.lock().unwrap();
 
@@ -308,9 +328,13 @@ impl SourcesQueueOutput {
                 if reported_channels.is_some_and(|channels| channels != next.channels())
                     || reported_sample_rate.is_some_and(|rate| rate != next.sample_rate())
                 {
-                    // The reader expects another format. It gets one silent frame of that, and
-                    // can ask for the format of the sound after it.
-                    (silence(|channels| channels.get() as usize), None)
+                    // The reader expects another format. It gets silence in that until it asks for
+                    // the format again. A reader that never does so still gets the sound.
+                    self.waits_for_reader = true;
+                    let wait = |channels: ChannelCount| {
+                        2 * FRAMES_BETWEEN_CHECKS * channels.get() as usize
+                    };
+                    (silence(wait), None)
                 } else {
                     next_sounds.pop_front().unwrap()
                 }
@@ -434,7 +458,9 @@ mod tests {
         tx.append(SamplesBuffer::new(nz!(2), nz!(8000), vec![0.1, 0.2]));
         tx.append(SamplesBuffer::new(nz!(3), nz!(8000), vec![0.3, 0.4, 0.5]));
         let samples: Vec<_> = rx.by_ref().collect();
-        assert_eq!(samples, [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]);
+        let (silence, sounds) = samples.split_at(samples.len() - 5);
+        assert_eq!(silence, [0.0; 64]);
+        assert_eq!(sounds, [0.1, 0.2, 0.3, 0.4, 0.5]);
     }
 
     #[test]
