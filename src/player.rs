@@ -359,7 +359,19 @@ mod tests {
 
     use crate::buffer::SamplesBuffer;
     use crate::math::nz;
-    use crate::{Player, Source};
+    use crate::mixer::{mixer, MixerSource};
+    use crate::source::SineWave;
+    use crate::{Player, SampleRate, Source};
+
+    const OUTPUT_RATES: [SampleRate; 2] = [nz!(48000), nz!(44100)];
+
+    /// The frequency of a tone in the next half second of a mono output.
+    fn frequency(output: &mut MixerSource) -> usize {
+        let half_a_second = output.sample_rate().get() as usize / 2;
+        let samples: Vec<_> = output.take(half_a_second).collect();
+        let rising = samples.windows(2).filter(|x| x[0] <= 0.0 && x[1] > 0.0);
+        2 * rising.count()
+    }
 
     #[test]
     fn test_pause_and_stop() {
@@ -440,6 +452,25 @@ mod tests {
 
         for _ in 0..v.len() {
             assert_eq!(queue_rx.next(), src.next());
+        }
+    }
+
+    #[test]
+    fn speed_set_before_the_first_sample_is_used() {
+        for rate in OUTPUT_RATES {
+            for speed in [0.5, 1.0, 2.0] {
+                let (input, mut output) = mixer(nz!(1), rate);
+                let player = Player::connect_new(&input);
+                player.append(SineWave::new(440.0));
+                player.set_speed(speed);
+                output.by_ref().take(3000).for_each(drop);
+                let expected = (440.0 * speed) as usize;
+                let measured = frequency(&mut output);
+                assert!(
+                    measured.abs_diff(expected) <= 4,
+                    "{measured} Hz at speed {speed} on {rate} Hz"
+                );
+            }
         }
     }
 }
