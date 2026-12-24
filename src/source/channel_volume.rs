@@ -67,7 +67,6 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        // TODO Need a test for this
         if self.current_channel >= self.channel_volumes.len() {
             self.current_channel = 0;
             self.current_sample = None;
@@ -77,7 +76,9 @@ where
                     self.current_sample = Some(self.current_sample.unwrap_or(0.0) + s);
                 }
             }
-            self.current_sample.map(|s| s / num_channels.get() as Float);
+            self.current_sample = self
+                .current_sample
+                .map(|s| s / num_channels.get() as Float);
         }
         let result = self
             .current_sample
@@ -122,5 +123,31 @@ where
     #[inline]
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.input.try_seek(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelVolume;
+    use crate::buffer::SamplesBuffer;
+    use crate::math::nz;
+    use crate::{ChannelCount, Sample};
+
+    fn output(channels: ChannelCount, samples: &[Sample]) -> Vec<Sample> {
+        let input = SamplesBuffer::new(channels, nz!(48000), samples);
+        ChannelVolume::new(input, vec![0.5, 2.0]).collect()
+    }
+
+    #[test]
+    fn equal_channels_are_as_loud_as_mono() {
+        let mono = output(nz!(1), &[1.0, 3.0]);
+        assert_eq!(mono, [0.5, 2.0, 1.5, 6.0]);
+        assert_eq!(output(nz!(2), &[1.0, 1.0, 3.0, 3.0]), mono);
+        assert_eq!(output(nz!(3), &[1.0, 1.0, 1.0, 3.0, 3.0, 3.0]), mono);
+    }
+
+    #[test]
+    fn different_channels_are_averaged() {
+        assert_eq!(output(nz!(2), &[1.0, 3.0, 4.0, 0.0]), [1.0, 4.0, 1.0, 4.0]);
     }
 }
