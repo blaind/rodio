@@ -1,6 +1,5 @@
 use crate::common::{ChannelCount, SampleRate};
 use crate::{math, Sample};
-use num_rational::Ratio;
 use std::collections::VecDeque;
 use std::mem;
 
@@ -12,21 +11,22 @@ where
 {
     /// The iterator that gives us samples.
     input: I,
-    /// We convert chunks of `from` samples into chunks of `to` samples.
+    /// The sample rate of the input.
     from: u32,
-    /// We convert chunks of `from` samples into chunks of `to` samples.
+    /// The sample rate of the output.
     to: u32,
     /// Number of channels in the stream
     channels: ChannelCount,
-    /// One sample per channel, extracted from `input`.
-    current_span: Vec<I::Item>,
-    /// Position of `current_sample` modulo `from`.
-    current_span_pos_in_chunk: u32,
-    /// The samples right after `current_sample` (one per channel), extracted from `input`.
+    /// Whether `current_frame` and `next_frame` are in use. Samples pass through without them
+    /// as long as both rates are equal.
+    interpolating: bool,
+    /// The place of the next output frame after `current_frame`, in units of `1 / to` of the
+    /// distance between two input frames. The input rate does not change what a unit is.
+    place: u64,
+    /// The input frame before the next output frame, with one sample per channel.
+    current_frame: Vec<I::Item>,
+    /// The input frame right after `current_frame`. Empty at the end of the input.
     next_frame: Vec<I::Item>,
-    /// The position of the next sample that the iterator should return, modulo `to`.
-    /// This counter is incremented (modulo `to`) every time the iterator is called.
-    next_output_span_pos_in_chunk: u32,
     /// The buffer containing the samples waiting to be output.
     output_buffer: VecDeque<I::Item>,
 }
@@ -40,53 +40,33 @@ where
     /// The converter uses simple linear interpolation for up-sampling
     /// and discards samples for down-sampling. This may introduce audible
     /// distortions in some cases (see [#584](https://github.com/RustAudio/rodio/issues/584)).
-    ///
-    /// # Limitations
-    /// Some rate conversions where target rate is high and rates are mutual primes the sample
-    /// interpolation may cause numeric overflows. Conversion between usual sample rates
-    /// 2400, 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, ... is expected to work.
-    ///
-    /// # Panic
-    /// Panics if `from`, `to` or `num_channels` are 0.
     #[inline]
     pub fn new(
-        mut input: I,
+        input: I,
         from: SampleRate,
         to: SampleRate,
         num_channels: ChannelCount,
     ) -> SampleRateConverter<I> {
-        let (first_samples, next_samples) = if from == to {
-            // if `from` == `to` == 1, then we just pass through
-            (Vec::new(), Vec::new())
-        } else {
-            let first = input
-                .by_ref()
-                .take(num_channels.get() as usize)
-                .collect::<Vec<_>>();
-            let next = input
-                .by_ref()
-                .take(num_channels.get() as usize)
-                .collect::<Vec<_>>();
-            (first, next)
-        };
-
-        // Reducing numerator to avoid numeric overflows during interpolation.
-        let (to, from) = Ratio::new(to.get(), from.get()).into_raw();
-
+        let channels = num_channels.get() as usize;
         SampleRateConverter {
             input,
-            from,
-            to,
+            from: from.get(),
+            to: to.get(),
             channels: num_channels,
-            current_span_pos_in_chunk: 0,
-            next_output_span_pos_in_chunk: 0,
-            current_span: first_samples,
-            next_frame: next_samples,
-            // Capacity: worst case is upsampling where we buffer multiple frames worth of samples.
-            output_buffer: VecDeque::with_capacity(
-                (to as f32 / from as f32).ceil() as usize * num_channels.get() as usize,
-            ),
+            interpolating: false,
+            place: 0,
+            current_frame: Vec::with_capacity(channels),
+            next_frame: Vec::with_capacity(channels),
+            output_buffer: VecDeque::with_capacity(channels),
         }
+    }
+
+    /// Changes the sample rate of the input. The sound goes on from the place where it is.
+    ///
+    /// Only call this between two output frames.
+    #[inline]
+    pub(crate) fn set_input_rate(&mut self, from: SampleRate) {
+        self.from = from.get();
     }
 
     /// Destroys this iterator and returns the underlying iterator.
@@ -107,18 +87,11 @@ where
         &self.input
     }
 
-    fn next_input_span(&mut self) {
-        self.current_span_pos_in_chunk += 1;
-
-        mem::swap(&mut self.current_span, &mut self.next_frame);
+    fn next_input_frame(&mut self) {
+        mem::swap(&mut self.current_frame, &mut self.next_frame);
         self.next_frame.clear();
-        for _ in 0..self.channels.get() {
-            if let Some(i) = self.input.next() {
-                self.next_frame.push(i);
-            } else {
-                break;
-            }
-        }
+        let channels = self.channels.get() as usize;
+        self.next_frame.extend(self.input.by_ref().take(channels));
     }
 }
 
@@ -129,111 +102,75 @@ where
     type Item = I::Item;
 
     fn next(&mut self) -> Option<I::Item> {
-        // the algorithm below doesn't work if `self.from == self.to`
-        if self.from == self.to {
-            debug_assert_eq!(self.from, 1);
-            return self.input.next();
-        }
-
         // Short circuit if there are some samples waiting.
         if let Some(sample) = self.output_buffer.pop_front() {
             return Some(sample);
         }
 
-        // The span we are going to return from this function will be a linear interpolation
-        // between `self.current_span` and `self.next_span`.
-
-        if self.next_output_span_pos_in_chunk == self.to {
-            // If we jump to the next span, we reset the whole state.
-            self.next_output_span_pos_in_chunk = 0;
-
-            self.next_input_span();
-            while self.current_span_pos_in_chunk != self.from {
-                self.next_input_span();
+        if !self.interpolating {
+            if self.from == self.to {
+                return self.input.next();
             }
-            self.current_span_pos_in_chunk = 0;
-        } else {
-            // Finding the position of the first sample of the linear interpolation.
-            let req_left_sample =
-                (self.from * self.next_output_span_pos_in_chunk / self.to) % self.from;
-
-            // Advancing `self.current_span`, `self.next_span` and
-            // `self.current_span_pos_in_chunk` until the latter variable
-            // matches `req_left_sample`.
-            while self.current_span_pos_in_chunk != req_left_sample {
-                self.next_input_span();
-                debug_assert!(self.current_span_pos_in_chunk < self.from);
-            }
+            self.interpolating = true;
+            self.place = 0;
+            self.next_input_frame();
+            self.next_input_frame();
         }
 
-        // Merging `self.current_span` and `self.next_span` into `self.output_buffer`.
-        // Note that `self.output_buffer` can be truncated if there is not enough data in
-        // `self.next_span`.
-        let mut result = None;
-        let numerator = (self.from * self.next_output_span_pos_in_chunk) % self.to;
-        for (off, (cur, next)) in self
-            .current_span
-            .iter()
-            .zip(self.next_frame.iter())
-            .enumerate()
-        {
-            let sample = math::lerp(*cur, *next, numerator, self.to);
+        let to = u64::from(self.to);
+        while self.place >= to && !self.current_frame.is_empty() {
+            self.place -= to;
+            self.next_input_frame();
+        }
 
-            if off == 0 {
-                result = Some(sample);
-            } else {
+        if self.next_frame.is_empty() {
+            // The last frame has no other one after it, and is played once.
+            self.output_buffer.extend(self.current_frame.drain(..));
+        } else {
+            let place = self.place as u32;
+            for (current, next) in self.current_frame.iter().zip(&self.next_frame) {
+                let sample = math::lerp(*current, *next, place, self.to);
                 self.output_buffer.push_back(sample);
             }
         }
-
-        // Incrementing the counter for the next iteration.
-        self.next_output_span_pos_in_chunk += 1;
-
-        if result.is_some() {
-            result
-        } else {
-            // draining `self.current_span`
-            let mut current_span = self.current_span.drain(..);
-            let r = current_span.next()?;
-            self.output_buffer.extend(current_span);
-            Some(r)
+        self.place += u64::from(self.from);
+        if self.from == self.to {
+            // An earlier rate can leave the output between two input frames, which dampens high
+            // tones. Go back to whole frames, so slowly that it cannot be heard.
+            self.place -= (self.place % to).min(to.div_ceil(2048));
         }
+
+        let first = self.output_buffer.pop_front();
+        if first.is_none() {
+            // The input is over. If it goes on later, it starts again.
+            self.interpolating = false;
+        }
+        first
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
+        let channels = usize::from(self.channels.get());
+        let held = [&self.current_frame, &self.next_frame];
+        let held = held.iter().filter(|frame| !frame.is_empty()).count();
         let apply = |samples: usize| {
-            // `samples_after_chunk` will contain the number of samples remaining after the chunk
-            // currently being processed
-            let samples_after_chunk = samples;
-            // adding the samples of the next chunk that may have already been read
-            let samples_after_chunk = if self.current_span_pos_in_chunk == self.from - 1 {
-                samples_after_chunk + self.next_frame.len()
-            } else {
-                samples_after_chunk
-            };
-            // removing the samples of the current chunk that have not yet been read
-            let samples_after_chunk = samples_after_chunk.saturating_sub(
-                self.from.saturating_sub(self.current_span_pos_in_chunk + 2) as usize
-                    * usize::from(self.channels.get()),
-            );
-            // calculating the number of samples after the transformation
-            // TODO: this is wrong here \|/
-            let samples_after_chunk = samples_after_chunk * self.to as usize / self.from as usize;
-
-            // `samples_current_chunk` will contain the number of samples remaining to be output
-            // for the chunk currently being processed
-            let samples_current_chunk = (self.to - self.next_output_span_pos_in_chunk) as usize
-                * usize::from(self.channels.get());
-
-            samples_current_chunk + samples_after_chunk + self.output_buffer.len()
+            let frames = (samples / channels + held) as u128;
+            let (from, to) = (u128::from(self.from), u128::from(self.to));
+            let place = u128::from(self.place);
+            // Output frames before the last input frame, and one for the last input frame unless
+            // the steps are so large that they jump over it.
+            let last = frames.saturating_sub(1) * to;
+            let before = last.saturating_sub(place).div_ceil(from);
+            let at_last = u128::from(place + before * from < frames * to);
+            let output = (before + at_last) * channels as u128 + self.output_buffer.len() as u128;
+            usize::try_from(output).unwrap_or(usize::MAX)
         };
 
-        if self.from == self.to {
-            self.input.size_hint()
-        } else {
-            let (min, max) = self.input.size_hint();
+        let (min, max) = self.input.size_hint();
+        if self.interpolating || self.from != self.to {
             (apply(min), max.map(apply))
+        } else {
+            (min, max)
         }
     }
 }
@@ -384,5 +321,48 @@ mod test {
         let output = output.collect::<Vec<_>>();
         assert_eq!(output, [0.0, 5.0, 10.0, 15.0]);
         assert!((size_estimation as f32 / output.len() as f32).abs() < 2.0);
+    }
+
+    /// Every output sample is on the line between the two input samples around its place.
+    #[test]
+    fn follows_the_definition_for_any_two_rates() {
+        let rates = [
+            (8000, 48000),
+            (44100, 48000),
+            (48000, 44100),
+            (96000, 48000),
+            // The products of these do not fit into 32 bits.
+            (96001, 48000),
+            (47999, 96000),
+            (191_999, 192_000),
+        ];
+        for (from, to) in rates {
+            for frames in [1, 2, 3, 100, 3 * from as usize] {
+                let input: Vec<Sample> = (0..2 * frames).map(|i| (i * i % 101) as Sample).collect();
+                let (from_rate, to_rate) = (from.try_into().unwrap(), to.try_into().unwrap());
+                let converter =
+                    SampleRateConverter::new(input.clone().into_iter(), from_rate, to_rate, nz!(2));
+                let expected_len = converter.len();
+                let output: Vec<Sample> = converter.collect();
+                assert_eq!(
+                    output.len(),
+                    expected_len,
+                    "{frames} frames, {from} to {to} Hz"
+                );
+                for (index, frame) in output.chunks(2).enumerate() {
+                    let place = index as u64 * from as u64;
+                    let first = (place / to as u64) as usize;
+                    let part = (place % to as u64) as f64 / to as f64;
+                    for channel in 0..2 {
+                        let sample = |frame: usize| input.get(2 * frame + channel).copied();
+                        let left = sample(first).unwrap() as f64;
+                        // The last frame has no neighbor and is played once.
+                        let right = sample(first + 1).map_or(left, |x| x as f64);
+                        let expected = left + (right - left) * part;
+                        assert!((frame[channel] as f64 - expected).abs() < 0.001);
+                    }
+                }
+            }
+        }
     }
 }
