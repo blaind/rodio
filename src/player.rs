@@ -361,7 +361,8 @@ mod tests {
     use crate::math::nz;
     use crate::mixer::{mixer, MixerSource};
     use crate::source::SineWave;
-    use crate::{Player, SampleRate, Source};
+    use crate::{ChannelCount, Player, Sample, SampleRate, Source};
+    use std::time::Duration;
 
     const OUTPUT_RATES: [SampleRate; 2] = [nz!(48000), nz!(44100)];
 
@@ -470,6 +471,153 @@ mod tests {
                     measured.abs_diff(expected) <= 4,
                     "{measured} Hz at speed {speed} on {rate} Hz"
                 );
+            }
+        }
+    }
+
+    /// A source that never reports a span, like a decoded WAV file.
+    struct Wav {
+        samples: Box<dyn Iterator<Item = Sample> + Send>,
+        channels: ChannelCount,
+        rate: SampleRate,
+    }
+
+    /// Two channels with a level each, without an end.
+    fn stereo_wav(rate: SampleRate, left: Sample, right: Sample) -> Wav {
+        Wav {
+            samples: Box::new([left, right].into_iter().cycle()),
+            channels: nz!(2),
+            rate,
+        }
+    }
+
+    impl Iterator for Wav {
+        type Item = Sample;
+
+        fn next(&mut self) -> Option<Sample> {
+            self.samples.next()
+        }
+    }
+
+    impl Source for Wav {
+        fn current_span_len(&self) -> Option<usize> {
+            None
+        }
+
+        fn channels(&self) -> ChannelCount {
+            self.channels
+        }
+
+        fn sample_rate(&self) -> SampleRate {
+            self.rate
+        }
+
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    /// The first `count` frames of a stereo output that are not silent.
+    fn first_frames(output: MixerSource, count: usize) -> Vec<(Sample, Sample)> {
+        let samples: Vec<_> = output.take(48000).collect();
+        let frames = samples.chunks_exact(2).map(|frame| (frame[0], frame[1]));
+        frames
+            .skip_while(|frame| *frame == (0.0, 0.0))
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn left_channel_stays_left_from_the_first_frame() {
+        for rate in OUTPUT_RATES {
+            // How much of the silence is played before the sound arrives. Zero is Bevy's usual case.
+            for silence in [0, 2, 100, 1022, 1024, 1026, 5000] {
+                let (input, mut output) = mixer(nz!(2), rate);
+                let player = Player::connect_new(&input);
+                output.by_ref().take(silence).for_each(drop);
+                player.append(stereo_wav(nz!(48000), 0.5, 0.0));
+                let frames = first_frames(output, 5000);
+                assert_eq!(frames.len(), 5000);
+                let leaks = frames.iter().filter(|frame| frame.1 != 0.0).count();
+                assert_eq!(leaks, 0, "after {silence} samples on {rate} Hz");
+                assert_eq!(frames[10].0, 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn second_sound_starts_in_its_own_format() {
+        for rate in OUTPUT_RATES {
+            for length in [100, 101, 40_000, 40_001] {
+                let buffer = SamplesBuffer::new(nz!(1), nz!(48000), vec![0.25; length]);
+                let wav = Wav {
+                    samples: Box::new(std::iter::repeat_n(0.25, length)),
+                    channels: nz!(1),
+                    rate: nz!(48000),
+                };
+                let sources: [Box<dyn Source + Send>; 2] = [Box::new(buffer), Box::new(wav)];
+                for first in sources {
+                    let (input, output) = mixer(nz!(2), rate);
+                    let player = Player::connect_new(&input);
+                    player.append(first);
+                    player.append(stereo_wav(nz!(24000), 0.5, -0.5));
+                    let samples: Vec<_> = output.take(100_000).collect();
+                    let frames: Vec<_> = samples.chunks_exact(2).collect();
+                    let begin = frames.iter().position(|frame| frame[1] < 0.0).unwrap();
+                    assert!(begin.abs_diff(length * rate.get() as usize / 48000) < 8);
+                    assert!(frames[begin + 4..]
+                        .iter()
+                        .all(|frame| **frame == [0.5, -0.5]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_moment_has_the_right_frequency() {
+        for rate in OUTPUT_RATES {
+            for speed in [1.0, 2.0] {
+                let tone: Vec<Sample> = SineWave::new(3000.0).take(48000).collect();
+                // The same samples at a sixth of the rate are 500 Hz.
+                let clip = SamplesBuffer::new(nz!(1), nz!(8000), tone);
+                let (input, output) = mixer(nz!(2), rate);
+                let player = Player::connect_new(&input);
+                player.append(clip);
+                player.set_speed(speed);
+                // Exactly four waves, so that each wrong millisecond counts.
+                let count = (rate.get() as f32 * 4.0 / (500.0 * speed)) as usize;
+                let frames = first_frames(output, count);
+                let rising = frames.windows(2).filter(|x| x[0].0 <= 0.0 && x[1].0 > 0.0);
+                let rising = rising.count();
+                assert!((3..=4).contains(&rising), "{rising} on {rate} Hz, {speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn speed_changes_a_sound_that_plays() {
+        for rate in OUTPUT_RATES {
+            let sine = || SineWave::new(440.0);
+            let sources: [Box<dyn Source + Send>; 2] = [
+                Box::new(sine()),
+                Box::new(sine().take_duration(Duration::from_secs(20))),
+            ];
+            for source in sources {
+                let (input, mut output) = mixer(nz!(1), rate);
+                let player = Player::connect_new(&input);
+                player.append(source);
+                output.by_ref().take(7000).for_each(drop);
+                for speed in [2.0, 0.5, 1.37, 1.0] {
+                    player.set_speed(speed);
+                    // The player looks for changes every 5 ms of the source.
+                    output.by_ref().take(1000).for_each(drop);
+                    let expected = (440.0 * speed) as usize;
+                    let measured = frequency(&mut output);
+                    assert!(
+                        measured.abs_diff(expected) <= 4,
+                        "{measured} Hz at speed {speed} on {rate} Hz"
+                    );
+                }
             }
         }
     }

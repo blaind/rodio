@@ -1,5 +1,6 @@
 //! Queue that plays sounds one after the other.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ pub fn queue(keep_alive_if_empty: bool) -> (Arc<SourcesQueueInput>, SourcesQueue
         input: input.clone(),
         samples_consumed_in_span: 0,
         padding_samples_remaining: 0,
+        reported_channels: Cell::new(None),
+        reported_sample_rate: Cell::new(None),
     };
 
     (input, output)
@@ -119,6 +122,12 @@ pub struct SourcesQueueOutput {
     // When a source ends mid-frame, this counts how many silence samples to inject
     // to complete the frame before transitioning to the next source.
     padding_samples_remaining: usize,
+
+    // The last answers of `channels` and `sample_rate`. A sound can be appended after the reader
+    // asked, and a source that reports no span does not say that it ends. The reader then expects
+    // another format than that of the next sound.
+    reported_channels: Cell<Option<ChannelCount>>,
+    reported_sample_rate: Cell<Option<SampleRate>>,
 }
 
 /// Returns a threshold span length that ensures frame alignment.
@@ -170,7 +179,7 @@ impl Source for SourcesQueueOutput {
 
     #[inline]
     fn channels(&self) -> ChannelCount {
-        if !self.current.is_exhausted() {
+        let channels = if !self.current.is_exhausted() {
             // Current source is active (producing samples)
             // - Initially: never (Empty is exhausted immediately)
             // - After append: the appended source while playing
@@ -187,12 +196,14 @@ impl Source for SourcesQueueOutput {
             // - With keep_alive: exhausted Zero between silence chunks (matches Empty)
             // - Without keep_alive: Empty (will end on next())
             self.current.channels()
-        }
+        };
+        self.reported_channels.set(Some(channels));
+        channels
     }
 
     #[inline]
     fn sample_rate(&self) -> SampleRate {
-        if !self.current.is_exhausted() {
+        let sample_rate = if !self.current.is_exhausted() {
             // Current source is active (producing samples)
             self.current.sample_rate()
         } else if let Some((next, _)) = self.input.next_sounds.lock().unwrap().front() {
@@ -202,7 +213,9 @@ impl Source for SourcesQueueOutput {
         } else {
             // Queue is empty, no sources queued
             self.current.sample_rate()
-        }
+        };
+        self.reported_sample_rate.set(Some(sample_rate));
+        sample_rate
     }
 
     #[inline]
@@ -280,24 +293,32 @@ impl SourcesQueueOutput {
             let _ = signal_after_end.send(());
         }
 
-        let (next, signal_after_end) = {
-            let mut next = self.input.next_sounds.lock().unwrap();
+        let reported_channels = self.reported_channels.take();
+        let reported_sample_rate = self.reported_sample_rate.take();
+        let silence = |samples: fn(ChannelCount) -> usize| {
+            let channels = reported_channels.unwrap_or(self.current.channels());
+            let sample_rate = reported_sample_rate.unwrap_or(self.current.sample_rate());
+            Box::new(Zero::new_samples(channels, sample_rate, samples(channels))) as Box<_>
+        };
 
-            if let Some(next) = next.pop_front() {
-                next
-            } else {
-                let channels = self.current.channels();
-                let silence = Box::new(Zero::new_samples(
-                    channels,
-                    self.current.sample_rate(),
-                    threshold(channels),
-                )) as Box<_>;
-                if self.input.keep_alive_if_empty.load(Ordering::Acquire) {
-                    // Play a short silence in order to avoid spinlocking.
-                    (silence, None)
+        let (next, signal_after_end) = {
+            let mut next_sounds = self.input.next_sounds.lock().unwrap();
+
+            if let Some((next, _)) = next_sounds.front() {
+                if reported_channels.is_some_and(|channels| channels != next.channels())
+                    || reported_sample_rate.is_some_and(|rate| rate != next.sample_rate())
+                {
+                    // The reader expects another format. It gets one silent frame of that, and
+                    // can ask for the format of the sound after it.
+                    (silence(|channels| channels.get() as usize), None)
                 } else {
-                    return Err(());
+                    next_sounds.pop_front().unwrap()
                 }
+            } else if self.input.keep_alive_if_empty.load(Ordering::Acquire) {
+                // Play a short silence in order to avoid spinlocking.
+                (silence(threshold), None)
+            } else {
+                return Err(());
             }
         };
 
@@ -388,6 +409,32 @@ mod tests {
         assert_eq!(rx.next(), Some(-10.0));
         assert_eq!(rx.next(), Some(10.0));
         assert_eq!(rx.next(), Some(-10.0));
+    }
+
+    #[test]
+    fn sound_does_not_start_in_another_format_than_reported() {
+        for keep_alive in [false, true] {
+            let (tx, mut rx) = queue::queue(keep_alive);
+            // The reader asks while the queue is empty, and the sound arrives before it reads.
+            assert_eq!(rx.channels(), nz!(1));
+            assert_eq!(rx.sample_rate(), nz!(48000));
+            tx.append(SamplesBuffer::new(nz!(2), nz!(8000), vec![0.5, -0.5]));
+            assert_eq!(rx.next(), Some(0.0));
+            assert_eq!(rx.channels(), nz!(2));
+            assert_eq!(rx.sample_rate(), nz!(8000));
+            assert_eq!(rx.next(), Some(0.5));
+            assert_eq!(rx.next(), Some(-0.5));
+        }
+    }
+
+    #[test]
+    fn reader_that_asks_once_gets_every_sound() {
+        let (tx, mut rx) = queue::queue(false);
+        assert_eq!(rx.channels(), nz!(1));
+        tx.append(SamplesBuffer::new(nz!(2), nz!(8000), vec![0.1, 0.2]));
+        tx.append(SamplesBuffer::new(nz!(3), nz!(8000), vec![0.3, 0.4, 0.5]));
+        let samples: Vec<_> = rx.by_ref().collect();
+        assert_eq!(samples, [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]);
     }
 
     #[test]

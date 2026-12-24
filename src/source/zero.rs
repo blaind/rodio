@@ -77,6 +77,7 @@ impl Source for Zero {
     #[inline]
     fn current_span_len(&self) -> Option<usize> {
         self.total_samples
+            .map(|total| if self.position < total { total } else { 0 })
     }
 
     #[inline]

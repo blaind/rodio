@@ -1,4 +1,3 @@
-use std::cmp;
 use std::time::Duration;
 
 use super::SeekError;
@@ -16,7 +15,10 @@ pub struct UniformSourceIterator<I>
 where
     I: Source,
 {
-    inner: Option<ChannelCountConverter<SampleRateConverter<Take<I>>>>,
+    // The converters for the format that the input has now. They are made with the first sample,
+    // because a queue does not know its format before.
+    inner: Option<ChannelCountConverter<SampleRateConverter<SameFormat<I>>>>,
+    pending: Option<I>,
     target_channels: ChannelCount,
     target_sample_rate: SampleRate,
     total_duration: Option<Duration>,
@@ -35,10 +37,10 @@ where
         target_sample_rate: SampleRate,
     ) -> UniformSourceIterator<I> {
         let total_duration = input.total_duration();
-        let input = UniformSourceIterator::bootstrap(input, target_channels, target_sample_rate);
 
         UniformSourceIterator {
-            inner: Some(input),
+            inner: None,
+            pending: Some(input),
             target_channels,
             target_sample_rate,
             total_duration,
@@ -50,20 +52,16 @@ where
         input: I,
         target_channels: ChannelCount,
         target_sample_rate: SampleRate,
-    ) -> ChannelCountConverter<SampleRateConverter<Take<I>>> {
+    ) -> ChannelCountConverter<SampleRateConverter<SameFormat<I>>> {
         let from_channels = input.channels();
         let from_sample_rate = input.sample_rate();
 
-        // Limit the span length to something reasonable. A span always ends between two frames,
-        // because the converters start with the first channel again after it. Some sources report
-        // a length that ends inside of a frame.
-        let span_len = input
-            .current_span_len()
-            .map(|x| x.min(32768).next_multiple_of(from_channels.get() as usize));
-
-        let input = Take {
+        let input = SameFormat {
             iter: input,
-            n: span_len,
+            channels: from_channels,
+            sample_rate: from_sample_rate,
+            left_in_frame: 0,
+            changed: false,
         };
         let input =
             SampleRateConverter::new(input, from_sample_rate, target_sample_rate, from_channels);
@@ -79,23 +77,35 @@ where
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(value) = self.inner.as_mut().unwrap().next() {
-            return Some(value);
+        loop {
+            if let Some(value) = self.inner.as_mut().and_then(|inner| inner.next()) {
+                return Some(value);
+            }
+
+            let (input, ended) = match self.inner.take() {
+                Some(inner) => {
+                    let input = inner.into_inner().into_inner();
+                    (input.iter, !input.changed)
+                }
+                None => (self.pending.take()?, false),
+            };
+
+            self.inner = Some(UniformSourceIterator::bootstrap(
+                input,
+                self.target_channels,
+                self.target_sample_rate,
+            ));
+            if ended {
+                return None;
+            }
         }
-
-        let input = self.inner.take().unwrap().into_inner().into_inner().iter;
-
-        let mut input =
-            UniformSourceIterator::bootstrap(input, self.target_channels, self.target_sample_rate);
-
-        let value = input.next();
-        self.inner = Some(input);
-        value
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.inner.as_ref().unwrap().size_hint().0, None)
+        let inner = self.inner.as_ref().map(|inner| inner.size_hint().0);
+        let pending = self.pending.as_ref().map(|pending| pending.size_hint().0);
+        (inner.or(pending).unwrap_or(0), None)
     }
 }
 
@@ -127,65 +137,61 @@ where
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         if let Some(input) = self.inner.as_mut() {
             input.inner_mut().inner_mut().inner_mut().try_seek(pos)
+        } else if let Some(pending) = self.pending.as_mut() {
+            pending.try_seek(pos)
         } else {
             Ok(())
         }
     }
 }
 
+/// Reads whole frames while the source keeps its format.
+///
+/// The format is checked before each frame and not only where a span ends. `Speed` changes the
+/// sample rate at any time, and not every source reports its spans, or reports them correctly.
 #[derive(Clone, Debug)]
-struct Take<I> {
+struct SameFormat<I> {
     iter: I,
-    n: Option<usize>,
+    channels: ChannelCount,
+    sample_rate: SampleRate,
+    left_in_frame: u16,
+    // The source goes on in another format, with the first channel.
+    changed: bool,
 }
 
-impl<I> Take<I> {
+impl<I> SameFormat<I> {
     #[inline]
     pub fn inner_mut(&mut self) -> &mut I {
         &mut self.iter
     }
 }
 
-impl<I> Iterator for Take<I>
+impl<I> Iterator for SameFormat<I>
 where
-    I: Iterator,
+    I: Source,
 {
     type Item = <I as Iterator>::Item;
 
     #[inline]
     fn next(&mut self) -> Option<<I as Iterator>::Item> {
-        if let Some(n) = &mut self.n {
-            if *n != 0 {
-                *n -= 1;
-                self.iter.next()
-            } else {
-                None
+        if self.left_in_frame == 0 {
+            self.changed = self.changed
+                || self.iter.channels() != self.channels
+                || self.iter.sample_rate() != self.sample_rate;
+            if self.changed {
+                return None;
             }
-        } else {
-            self.iter.next()
+            self.left_in_frame = self.channels.get();
         }
+        self.left_in_frame -= 1;
+        self.iter.next()
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if let Some(n) = self.n {
-            let (lower, upper) = self.iter.size_hint();
-
-            let lower = cmp::min(lower, n);
-
-            let upper = match upper {
-                Some(x) if x < n => Some(x),
-                _ => Some(n),
-            };
-
-            (lower, upper)
-        } else {
-            self.iter.size_hint()
-        }
+        self.iter.size_hint()
     }
 }
-
-impl<I> ExactSizeIterator for Take<I> where I: ExactSizeIterator {}
 
 #[cfg(test)]
 mod tests {
