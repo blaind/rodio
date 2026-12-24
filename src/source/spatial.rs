@@ -123,6 +123,8 @@ mod tests {
     use super::Spatial;
     use crate::buffer::SamplesBuffer;
     use crate::math::nz;
+    use crate::queue::queue;
+    use crate::source::UniformSourceIterator;
     use crate::Sample;
 
     /// The levels of the left and the right ear for an emitter on the axis through both ears.
@@ -151,6 +153,23 @@ mod tests {
                 let (left, right) = levels(distance, ear_gap);
                 assert!(right > left, "{distance} away, ears {ear_gap} apart");
                 assert_eq!(levels(-distance, ear_gap), (right, left));
+            }
+        }
+    }
+
+    #[test]
+    fn mono_clip_of_any_length_keeps_its_side() {
+        let ears = ([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        for (from, to) in [(8000, 48000), (44100, 48000), (48000, 44100)] {
+            let (from, to) = (from.try_into().unwrap(), to.try_into().unwrap());
+            for length in (1..=65).chain([32_767, 32_768, 32_769]) {
+                let clip = SamplesBuffer::new(nz!(1), from, vec![1.0; length]);
+                let (input, queue) = queue(false);
+                input.append(Spatial::new(clip, [5.0, 0.0, 0.0], ears.0, ears.1));
+                let output: Vec<_> = UniformSourceIterator::new(queue, nz!(2), to).collect();
+                assert_eq!(output.len() % 2, 0);
+                let wrong = output.chunks(2).filter(|frame| frame[1] <= frame[0]);
+                assert_eq!(wrong.count(), 0, "{length} samples, {from} to {to} Hz");
             }
         }
     }

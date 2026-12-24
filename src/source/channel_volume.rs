@@ -76,9 +76,7 @@ where
                     self.current_sample = Some(self.current_sample.unwrap_or(0.0) + s);
                 }
             }
-            self.current_sample = self
-                .current_sample
-                .map(|s| s / num_channels.get() as Float);
+            self.current_sample = self.current_sample.map(|s| s / num_channels.get() as Float);
         }
         let result = self
             .current_sample
